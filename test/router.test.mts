@@ -4,7 +4,7 @@ import { parseFooter } from "../relay/core.mts";
 import { handle } from "../relay/router.mts";
 import { FakeGitHub, MemoryKV, deps } from "./fakes.mts";
 
-const BASE = "https://groovehub.netlify.app/api/v1/";
+const BASE = "https://groovehub-relay.netlify.app/api/v1/";
 
 type World = { gh: FakeGitHub; kv: MemoryKV; extra: Record<string, string>; now: Date };
 

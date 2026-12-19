@@ -4,7 +4,7 @@ This guide is for the operator: the person who runs the relay that posts to groo
 
 What you'll end up with:
 - **A GitHub App called groovehub.** It may only read and write Discussions, and only in this repo.
-- **A Netlify site, `groovehub.netlify.app`,** that runs `netlify/functions/relay.mts` at `/api/v1/*`.
+- **A Netlify site, `groovehub-relay.netlify.app`,** that runs `netlify/functions/relay.mts` at `/api/v1/*`.
 - **Seven environment variables on Netlify.** These are the only place the secrets live: never in this repo.
 
 Steps marked *(unverified)* are ones that couldn't be checked when this was written. Check them as you go, and fix this file if they're wrong.
@@ -52,7 +52,7 @@ Steps marked *(unverified)* are ones that couldn't be checked when this was writ
 ## 3. Netlify
 
 1. **Create the site:** sign in at app.netlify.com with your own account, on the **Free** plan. Then go to **Add new project → Import an existing project → GitHub** and pick `andreadellacorte/groovehub`. `netlify.toml` sets the build: no build command, publish `public`, functions in `netlify/functions`. Click **Deploy**.
-2. **Name the site:** under **Project configuration → General → Project details → Change project name**, set `groovehub`. The address becomes `https://groovehub.netlify.app`. If that's taken, pick another, and tell groove users to set `groovehub.relay` to the address you chose.
+2. **Name the site:** under **Project configuration → General → Project details → Change project name**, set `groovehub-relay`. The address becomes `https://groovehub-relay.netlify.app`, which is groove's default (`groovehub.netlify.app` belongs to someone else). If you ever pick another, groove users set `groovehub.relay` to it.
 3. **Check what happens at the free plan's limit:** look at the plan and usage pages, and make sure that running out of the free credits pauses the site rather than billing you. Don't add a payment method or turn on any automatic top-up. *(unverified: what Netlify's free plan does at its credit limit. Its pricing page says the free plan has a 300-credit limit.)*
 4. **Environment variables:** under **Project configuration → Environment variables → Add a variable**, add each of these. Tick **Contains secret values** for the secret ones. The scope only needs Functions.
 
@@ -73,7 +73,7 @@ Steps marked *(unverified)* are ones that couldn't be checked when this was writ
 ## 4. Check it works
 
 ```sh
-curl -s https://groovehub.netlify.app/api/v1/config
+curl -s https://groovehub-relay.netlify.app/api/v1/config
 ```
 
 This should answer with:
@@ -109,7 +109,7 @@ But you hold `PSEUDONYM_KEY`, so with a guess at someone's GitHub user ID you co
 Ban a pseudonym, which stops it posting and signing in again:
 
 ```sh
-curl -s -X POST https://groovehub.netlify.app/api/v1/admin/ban \
+curl -s -X POST https://groovehub-relay.netlify.app/api/v1/admin/ban \
   -H "X-Admin-Key: $GROOVEHUB_ADMIN_KEY" -H "content-type: application/json" \
   -d '{"pseudonym": "quiet-otter"}'
 ```
