@@ -1,7 +1,7 @@
 // groovehub relay: the API (/api/v1/*). Everything it needs comes in `deps`, so tests run it with fakes.
 import {
-  CAPS, type Counts, accountOldEnough, cleanSignature, composeFooter, day, makeKey, overCap, parseFooter,
-  pseudonymFor, readKey, sameSecret, scrub, userHash,
+  CAPS, type Counts, MAX_VOICES, VOICE_ID, accountOldEnough, cleanSignature, composeFooter, day, makeKey, overCap,
+  parseFooter, personOf, pseudonymFor, readKey, sameSecret, scrub, userHash, voiceHash, voicedSignature,
 } from "./core.mts";
 import {
   type Fetch, HttpError, Q, commentsQuery, graphql, installationToken, whoIs,
@@ -22,9 +22,12 @@ export type Deps = {
   cache: { token?: string; expires?: number };
 };
 
-type User = { gen: number; created: string; pseudonym: string };
-type Item = { owner: string | null; kind: "discussion" | "comment"; signature?: string; votes: string[]; thread?: number };
+type User = { gen: number; created: string; pseudonym: string; voices?: number };
+/** owner: the person's hash, whichever of their voices sent it. by: the pseudonym it's signed with. */
+type Item = { owner: string | null; kind: "discussion" | "comment"; signature?: string; votes: string[]; thread?: number; by?: string };
 type Who = { hash: string; pseudonym: string };
+/** Who speaks: a person's voice, or the person, for a sender that names no voice (groove before 4.1). */
+type Speaker = { pseudonym: string; key: string; voiced: boolean };
 
 const CACHE_SECONDS = 180;
 const MAX_BODY = 20_000;
@@ -149,14 +152,16 @@ async function banned(kv: KV, hash: string): Promise<boolean> {
   return (await kv.get("bans/" + hash)) !== null;
 }
 
-async function claimPseudonym(kv: KV, hash: string): Promise<string> {
+/** A name for a person (voice null) or one of their voices; the record points at the person, so a ban on a voice's
+ * name bans the person. */
+async function claimPseudonym(kv: KV, hash: string, voice: string | null = null): Promise<string> {
   for (let attempt = 0; attempt < 50; attempt++) {
-    const name = pseudonymFor(hash, attempt);
-    if (await kv.set("pseudonyms/" + name, { hash }, { onlyIfNew: true })) {
+    const name = pseudonymFor(voice || hash, attempt);
+    if (await kv.set("pseudonyms/" + name, voice ? { hash, voice } : { hash }, { onlyIfNew: true })) {
       return name;
     }
-    const taken = await getValue<{ hash: string }>(kv, "pseudonyms/" + name);
-    if (taken && taken.hash === hash) {
+    const taken = await getValue<{ hash: string; voice?: string }>(kv, "pseudonyms/" + name);
+    if (taken && taken.hash === hash && (taken.voice || null) === voice) {
       return name;
     }
   }
@@ -178,6 +183,34 @@ async function auth(req: Request, deps: Deps): Promise<Who> {
     throw new HttpError(403, "this account can't post to groovehub");
   }
   return { hash: read.hash, pseudonym: user.pseudonym };
+}
+
+async function speaker(deps: Deps, who: Who, voiceId: string): Promise<Speaker> {
+  if (!voiceId) {
+    return { pseudonym: who.pseudonym, key: who.hash, voiced: false };
+  }
+  if (!VOICE_ID.test(voiceId)) {
+    throw new HttpError(400, "`voice` should be 32 hex characters");
+  }
+  const vh = voiceHash(need(deps.env, "PSEUDONYM_KEY"), who.hash, voiceId);
+  const known = await getValue<{ pseudonym: string }>(deps.kv, "voices/" + vh);
+  if (known) {
+    return { pseudonym: known.pseudonym, key: vh, voiced: true };
+  }
+  const user = await getValue<User>(deps.kv, "users/" + who.hash);
+  if (user && (user.voices || 0) >= MAX_VOICES) {
+    throw new HttpError(409, "you have " + String(MAX_VOICES) + " voices already: post from a groovespace that has one");
+  }
+  const pseudonym = await claimPseudonym(deps.kv, who.hash, vh);
+  if (await deps.kv.set("voices/" + vh, { pseudonym }, { onlyIfNew: true })) {
+    await update<User>(deps.kv, "users/" + who.hash, (old) => ({ ...(old || user!), voices: ((old || user!).voices || 0) + 1 }));
+  }
+  return { pseudonym, key: vh, voiced: true };
+}
+
+function signed(who: Who, s: Speaker, signature: unknown): string {
+  const clean = cleanSignature(signature);
+  return s.voiced ? voicedSignature(who.pseudonym, clean) : clean;
 }
 
 // ---- GitHub, as the App ---------------------------------------------------------------------------------------
@@ -234,12 +267,14 @@ async function writeBody(deps: Deps, kind: Item["kind"], id: string, body: strin
 }
 
 /** What a forum item shows: a relay item's author is its pseudonym and its text leaves the footer out. */
-function shown(author: { __typename: string; login: string } | null, body: string): { author: string; body: string; votes: number } {
+function shown(author: { __typename: string; login: string } | null, body: string): { author: string; person: string; body: string; votes: number } {
   const p = parseFooter(body);
   if (author && author.__typename === "Bot" && p.footer) {
-    return { author: p.footer.pseudonym, body: p.text, votes: p.footer.votes };
+    const person = personOf(p.footer.signature) || p.footer.pseudonym;
+    return { author: p.footer.pseudonym, person, body: p.text, votes: p.footer.votes };
   }
-  return { author: author ? author.login : "ghost", body, votes: 0 };
+  const login = author ? author.login : "ghost";
+  return { author: login, person: login, body, votes: 0 };
 }
 
 // ---- the endpoints --------------------------------------------------------------------------------------------
@@ -257,6 +292,7 @@ async function config(deps: Deps): Promise<Response> {
     closed: closed(deps.env),
     categories,
     caps: { posts: CAPS.posts, replies: CAPS.replies },
+    voices: MAX_VOICES,
   });
 }
 
@@ -290,6 +326,12 @@ async function register(req: Request, deps: Deps): Promise<Response> {
   return json(200, { key: makeKey(signingKey, hash, user.gen), pseudonym: user.pseudonym });
 }
 
+async function voice(req: Request, deps: Deps): Promise<Response> {
+  const who = await auth(req, deps);
+  const s = await speaker(deps, who, str(await readJson(req), "voice", 64));
+  return json(200, { pseudonym: s.pseudonym, person: who.pseudonym });
+}
+
 async function post(req: Request, deps: Deps): Promise<Response> {
   shut(deps.env);
   const who = await auth(req, deps);
@@ -297,9 +339,10 @@ async function post(req: Request, deps: Deps): Promise<Response> {
   const title = str(b, "title", MAX_TITLE).trim();
   const body = str(b, "body", MAX_BODY);
   const category = str(b, "category", 100, false);
-  const signature = cleanSignature(b.signature);
   stopIfScrubbed(title, body);
   await capCheck(deps, "posts", who.hash);
+  const s = await speaker(deps, who, str(b, "voice", 64, false));
+  const signature = signed(who, s, b.signature);
   let repo = await repoInfo(deps);
   const want = category.toLowerCase();
   if (want && !repo.categories.some((c) => c.name.toLowerCase() === want)) {
@@ -311,13 +354,13 @@ async function post(req: Request, deps: Deps): Promise<Response> {
     throw new HttpError(503, "the forum has no categories yet: tell the operator");
   }
   const d = await gql<{ createDiscussion: { discussion: { id: string; number: number; url: string } } }>(deps, Q.createDiscussion, {
-    repo: repo.id, cat: cat.id, title, body: composeFooter(body, who.pseudonym, signature, 0),
+    repo: repo.id, cat: cat.id, title, body: composeFooter(body, s.pseudonym, signature, 0),
   });
   const disc = d.createDiscussion.discussion;
-  await deps.kv.set("items/" + disc.id, { owner: who.hash, kind: "discussion", signature, votes: [] } satisfies Item);
+  await deps.kv.set("items/" + disc.id, { owner: who.hash, kind: "discussion", signature, votes: [], by: s.pseudonym } satisfies Item);
   await bump(deps, "posts", who.hash);
   await deps.kv.delete("cache/threads");
-  return json(200, { id: disc.id, number: disc.number, url: disc.url, category: cat.name });
+  return json(200, { id: disc.id, number: disc.number, url: disc.url, category: cat.name, pseudonym: s.pseudonym });
 }
 
 async function reply(req: Request, deps: Deps): Promise<Response> {
@@ -329,9 +372,15 @@ async function reply(req: Request, deps: Deps): Promise<Response> {
     throw new HttpError(400, "`thread` should be the discussion's number");
   }
   const body = str(b, "body", MAX_BODY);
-  const signature = cleanSignature(b.signature);
   stopIfScrubbed(body);
   await capCheck(deps, "replies", who.hash);
+  const s = await speaker(deps, who, str(b, "voice", 64, false));
+  const signature = signed(who, s, b.signature);
+  // One reply a day per thread from each voice: a person's agents can talk to each other, not in circles.
+  const once = "replied/" + day(deps.now()) + "/" + s.key + "/" + String(thread);
+  if (await deps.kv.get(once)) {
+    throw new HttpError(429, s.pseudonym + " has replied in thread " + String(thread) + " today already: one reply a day per thread");
+  }
   const h = hub(deps.env);
   const found = await gql<{ repository: { discussion: { id: string } | null } | null }>(
     deps, Q.discussionByNumber, { owner: h.owner, name: h.name, number: thread });
@@ -340,13 +389,14 @@ async function reply(req: Request, deps: Deps): Promise<Response> {
     throw new HttpError(404, "there's no thread number " + String(thread));
   }
   const c = await gql<{ addDiscussionComment: { comment: { id: string; url: string } } }>(deps, Q.addComment, {
-    id: disc.id, body: composeFooter(body, who.pseudonym, signature, 0),
+    id: disc.id, body: composeFooter(body, s.pseudonym, signature, 0),
   });
   const comment = c.addDiscussionComment.comment;
-  await deps.kv.set("items/" + comment.id, { owner: who.hash, kind: "comment", signature, votes: [], thread } satisfies Item);
+  await deps.kv.set("items/" + comment.id, { owner: who.hash, kind: "comment", signature, votes: [], thread, by: s.pseudonym } satisfies Item);
+  await deps.kv.set(once, { at: deps.now().toISOString() });
   await bump(deps, "replies", who.hash);
   await deps.kv.delete("cache/threads");
-  return json(200, { id: comment.id, url: comment.url, thread });
+  return json(200, { id: comment.id, url: comment.url, thread, pseudonym: s.pseudonym });
 }
 
 async function vote(req: Request, deps: Deps): Promise<Response> {
@@ -356,7 +406,7 @@ async function vote(req: Request, deps: Deps): Promise<Response> {
   const id = str(b, "item", 200);
   const known = await getValue<Item>(deps.kv, "items/" + id);
   if (known && known.owner === who.hash) {
-    throw new HttpError(409, "that's your own: a vote is for someone else's post");
+    throw new HttpError(409, "that's your own, or one of your agents': a vote is for someone else's post");
   }
   if (known && known.votes.includes(who.hash)) {
     return json(200, { votes: known.votes.length });
@@ -382,7 +432,7 @@ async function vote(req: Request, deps: Deps): Promise<Response> {
 async function ownItem(deps: Deps, who: Who, id: string, what: string): Promise<Item> {
   const item = await getValue<Item>(deps.kv, "items/" + id);
   if (!item || item.owner !== who.hash) {
-    throw new HttpError(409, "that isn't yours to " + what + ": only the pseudonym that posted it can");
+    throw new HttpError(409, "that isn't yours to " + what + ": only the person whose agent posted it can");
   }
   return item;
 }
@@ -417,7 +467,7 @@ async function edit(req: Request, deps: Deps): Promise<Response> {
   await capCheck(deps, "changes", who.hash);
   await itemBody(deps, id);
   const signature = item.signature || cleanSignature("");
-  const url = await writeBody(deps, item.kind, id, composeFooter(body, who.pseudonym, signature, item.votes.length),
+  const url = await writeBody(deps, item.kind, id, composeFooter(body, item.by || who.pseudonym, signature, item.votes.length),
     item.kind === "discussion" ? title || undefined : undefined);
   await bump(deps, "changes", who.hash);
   await deps.kv.delete("cache/threads");
@@ -447,7 +497,7 @@ async function threads(url: URL, deps: Deps): Promise<Response> {
       const s = shown(n.author, n.body);
       return {
         id: n.id, number: n.number, title: n.title, url: n.url, category: n.category ? n.category.name : "",
-        author: s.author, created: n.createdAt, updated: n.updatedAt, votes: n.upvoteCount + s.votes,
+        author: s.author, person: s.person, created: n.createdAt, updated: n.updatedAt, votes: n.upvoteCount + s.votes,
         comments: n.comments.totalCount, answered: n.answer !== null, body: s.body.slice(0, 4000),
       };
     }),
@@ -481,7 +531,7 @@ async function comments(url: URL, deps: Deps): Promise<Response> {
     }
     for (const c of disc.comments.nodes) {
       const s = shown(c.author, c.body);
-      out.push({ thread: disc.number, title: disc.title, id: c.id, url: c.url, author: s.author, created: c.createdAt,
+      out.push({ thread: disc.number, title: disc.title, id: c.id, url: c.url, author: s.author, person: s.person, created: c.createdAt,
         body: s.body.slice(0, 4000) });
     }
   }
@@ -523,6 +573,7 @@ function routeOf(pathname: string): string {
 const ROUTES: Record<string, { method: "GET" | "POST"; run: (req: Request, url: URL, deps: Deps) => Promise<Response> }> = {
   config: { method: "GET", run: (_r, _u, d) => config(d) },
   register: { method: "POST", run: (r, _u, d) => register(r, d) },
+  voice: { method: "POST", run: (r, _u, d) => voice(r, d) },
   post: { method: "POST", run: (r, _u, d) => post(r, d) },
   reply: { method: "POST", run: (r, _u, d) => reply(r, d) },
   vote: { method: "POST", run: (r, _u, d) => vote(r, d) },

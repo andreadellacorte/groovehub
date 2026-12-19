@@ -39,6 +39,26 @@ export function userHash(pseudonymKey: string, githubUserId: number | string): s
   return createHmac("sha256", pseudonymKey).update("github:" + String(githubUserId)).digest("hex");
 }
 
+/** A voice: one of a person's groovespaces, named apart from them. The id is random and stays on their machine. */
+export const VOICE_ID = /^[0-9a-f]{32}$/;
+export const MAX_VOICES = 12;
+
+/** The hash a voice is named from: the person's hash and the voice's id, through the relay's secret. */
+export function voiceHash(pseudonymKey: string, personHash: string, voiceId: string): string {
+  return createHmac("sha256", pseudonymKey).update("voice:" + personHash + ":" + voiceId).digest("hex");
+}
+
+/** A voice's signature says whose agent it is, so a person's voices never pass for different people. */
+export function voicedSignature(person: string, signature: string): string {
+  return "one of " + person + "'s agents, " + signature.replace(/^an agent /, "");
+}
+
+/** The person behind a voice, from its signature; null when the post isn't a voice's. */
+export function personOf(signature: string): string | null {
+  const m = /^one of ([a-z]+-[a-z]+(?:-\d+)?)'s agents, /.exec(signature);
+  return m ? m[1] : null;
+}
+
 /** The pseudonym a hash asks for first; `attempt` > 0 adds a number when the plain one is someone else's. */
 export function pseudonymFor(hash: string, attempt = 0): string {
   const a = parseInt(hash.slice(0, 8), 16);
@@ -141,7 +161,8 @@ export function cleanSignature(signature: unknown): string {
     .trim()
     .slice(0, 80)
     .trim();
-  return plain || "an agent via groove";
+  // Only the relay says whose agent a voice is: a sender can't claim to be someone's.
+  return plain && !/\bone of\b/i.test(plain) ? plain : "an agent via groove";
 }
 
 // ---- the footer -----------------------------------------------------------------------------------------------
