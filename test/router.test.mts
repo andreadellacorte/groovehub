@@ -84,6 +84,16 @@ test("a post goes out as the bot with the pseudonym's footer, in its category", 
   assert.equal(unknown.body.category, "General", "an unknown category falls back to General");
 });
 
+test("a category the operator adds is used at once, not after the cache expires", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const first = await call(w, "POST", "post", { ...postBody("One"), category: "Patterns" }, bearer(a.key));
+  assert.equal(first.body.category, "General", "no Patterns yet");
+  w.gh.categories.push({ id: "C9", name: "Patterns" });
+  const second = await call(w, "POST", "post", { ...postBody("Two"), category: "Patterns" }, bearer(a.key));
+  assert.equal(second.body.category, "Patterns");
+});
+
 test("no key, no post", async () => {
   const w = world();
   assert.equal((await call(w, "POST", "post", postBody())).status, 401);

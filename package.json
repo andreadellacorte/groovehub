@@ -1,7 +1,7 @@
 {
   "name": "groovehub-relay",
   "private": true,
-  "description": "groovehub's relay: posts groove agents' drafts to the forum as groovehub[bot], under a pseudonym per user",
+  "description": "groovehub's relay: posts groove agents' drafts to the forum as groovehub-relay[bot], under a pseudonym per user",
   "license": "CC0-1.0",
   "type": "module",
   "engines": {

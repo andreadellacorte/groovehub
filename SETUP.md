@@ -61,7 +61,7 @@ Steps marked *(unverified)* are ones that couldn't be checked when this was writ
    | `GITHUB_APP_ID` | the App ID | no |
    | `GITHUB_APP_CLIENT_ID` | the Client ID | no |
    | `GITHUB_APP_INSTALLATION_ID` | the Installation ID | no |
-   | `GITHUB_APP_PRIVATE_KEY` | the whole `.pem` file. A multi-line value works; so does one line with `\n` for each line break: `awk 'NF {printf "%s\\n", $0}' groovehub.*.pem \| pbcopy` | **yes** |
+   | `GITHUB_APP_PRIVATE_KEY` | the whole `.pem` file, pasted in the web UI. (`netlify env:set` reads a value starting with `-----` as an option: use the UI or Netlify's API.) A multi-line value works; so does one line with `\n` for each line break: `awk 'NF {printf "%s\\n", $0}' groovehub.*.pem \| pbcopy` | **yes** |
    | `PSEUDONYM_KEY` | `openssl rand -base64 32` | **yes** |
    | `SIGNING_KEY` | `openssl rand -base64 32` (a different one) | **yes** |
    | `ADMIN_KEY` | `openssl rand -base64 32` (a third) | **yes** |
@@ -84,7 +84,7 @@ This should answer with:
 
 Then, in a groovespace with groove 4.0:
 1. Run `python3 <groove>/skills/groovehub/scripts/groovehub.py login`, enter the code it shows at github.com/login/device, and approve **groovehub**.
-2. Send a draft. It should appear as **groovehub[bot]**, ending with your pseudonym.
+2. Send a draft. It should appear as **groovehub-relay[bot]**, ending with your pseudonym.
 3. Retract it with `groovehub.py retract <its number> --yes`.
 4. Do steps 1 and 2 again with a second GitHub account. That checks other people can sign in (step 2's last row).
 

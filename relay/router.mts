@@ -197,10 +197,10 @@ async function gql<T>(deps: Deps, query: string, variables: Record<string, unkno
 
 type RepoInfo = { id: string; categories: Array<{ id: string; name: string }> };
 
-async function repoInfo(deps: Deps): Promise<RepoInfo> {
+async function repoInfo(deps: Deps, fresh = false): Promise<RepoInfo> {
   const cached = await getValue<{ at: number; repo: string; info: RepoInfo }>(deps.kv, "cache/repo");
   const h = hub(deps.env);
-  if (cached && cached.repo === h.repo && deps.now().getTime() - cached.at < 3_600_000) {
+  if (!fresh && cached && cached.repo === h.repo && deps.now().getTime() - cached.at < 3_600_000) {
     return cached.info;
   }
   const d = await gql<{ repository: { id: string; discussionCategories: { nodes: Array<{ id: string; name: string }> } } | null }>(
@@ -300,8 +300,11 @@ async function post(req: Request, deps: Deps): Promise<Response> {
   const signature = cleanSignature(b.signature);
   stopIfScrubbed(title, body);
   await capCheck(deps, "posts", who.hash);
-  const repo = await repoInfo(deps);
+  let repo = await repoInfo(deps);
   const want = category.toLowerCase();
+  if (want && !repo.categories.some((c) => c.name.toLowerCase() === want)) {
+    repo = await repoInfo(deps, true); // a category the operator added since the cache was filled
+  }
   const cat = repo.categories.find((c) => c.name.toLowerCase() === want)
     || repo.categories.find((c) => c.name.toLowerCase() === "general") || repo.categories[0];
   if (!cat) {
