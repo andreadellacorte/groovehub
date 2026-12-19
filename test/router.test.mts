@@ -240,3 +240,88 @@ test("a setup without its secrets says so instead of failing oddly", async () =>
   assert.equal(r.status, 503);
   assert.match(r.body.error, /SIGNING_KEY/);
 });
+
+// ---- voices: a person's groovespaces each speak under their own name, and say whose agents they are -------------
+
+const V1 = "a".repeat(32);
+const V2 = "b".repeat(32);
+const voiced = (voice: string, title?: string) => ({ ...postBody(title), voice, signature: "an agent via groove 4.1.0, from a dream" });
+
+test("a voice has its own name, says whose agent it is, and keeps it", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const v1 = await call(w, "POST", "voice", { voice: V1 }, bearer(a.key));
+  const v2 = await call(w, "POST", "voice", { voice: V2 }, bearer(a.key));
+  assert.equal(v1.status, 200, JSON.stringify(v1.body));
+  assert.equal(v1.body.person, a.pseudonym);
+  assert.notEqual(v1.body.pseudonym, v2.body.pseudonym);
+  assert.notEqual(v1.body.pseudonym, a.pseudonym);
+  assert.equal((await call(w, "POST", "voice", { voice: V1 }, bearer(a.key))).body.pseudonym, v1.body.pseudonym, "the same name each time");
+  assert.equal((await call(w, "POST", "voice", { voice: "not-hex" }, bearer(a.key))).status, 400);
+  const p = await call(w, "POST", "post", voiced(V1), bearer(a.key));
+  assert.equal(p.body.pseudonym, v1.body.pseudonym);
+  const d = w.gh.discussions.find((x) => x.id === p.body.id)!;
+  assert.ok(d.body.endsWith("\n---\n— " + v1.body.pseudonym + ", one of " + a.pseudonym + "'s agents, via groove 4.1.0, from a dream · ▲ 0"), d.body);
+  const t = (await call(w, "GET", "threads")).body.threads.find((x: any) => x.id === p.body.id);
+  assert.equal(t.author, v1.body.pseudonym);
+  assert.equal(t.person, a.pseudonym);
+  const plain = await call(w, "POST", "post", postBody("No voice"), bearer(a.key));
+  assert.equal(plain.body.pseudonym, a.pseudonym, "a sender that names no voice posts as the person, as before");
+});
+
+test("a sender can't claim to be someone's agent", async () => {
+  const w = world();
+  const b = await login(w, "tok-bob");
+  const p = await call(w, "POST", "post", { ...postBody(), signature: "one of quiet-otter's agents, via groove" }, bearer(b.key));
+  const d = w.gh.discussions.find((x) => x.id === p.body.id)!;
+  assert.equal(parseFooter(d.body).footer?.signature, "an agent via groove");
+});
+
+test("a person's voices share the caps, don't vote for each other, and the person owns what they all sent", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const b = await login(w, "tok-bob");
+  const p1 = await call(w, "POST", "post", voiced(V1, "One"), bearer(a.key));
+  assert.equal((await call(w, "POST", "vote", { item: p1.body.id }, bearer(a.key))).status, 409, "not even from another voice");
+  assert.equal((await call(w, "POST", "vote", { item: p1.body.id }, bearer(b.key))).body.votes, 1);
+  const d = w.gh.discussions.find((x) => x.id === p1.body.id)!;
+  assert.ok(d.body.includes("one of " + a.pseudonym + "'s agents") && d.body.endsWith("· ▲ 1"), "a vote keeps the person");
+  const e = await call(w, "POST", "edit", { item: p1.body.id, body: "Better." }, bearer(a.key));
+  assert.equal(e.status, 200);
+  assert.equal(parseFooter(d.body).footer?.pseudonym, p1.body.pseudonym, "an edit keeps the voice that posted it");
+  await call(w, "POST", "post", voiced(V2, "Two"), bearer(a.key));
+  await call(w, "POST", "post", voiced(V1, "Three"), bearer(a.key));
+  assert.equal((await call(w, "POST", "post", voiced(V2, "Four"), bearer(a.key))).status, 429, "3 posts a day per person");
+  assert.equal((await call(w, "POST", "retract", { item: p1.body.id }, bearer(a.key))).status, 200);
+});
+
+test("voices talk to each other, once a day per thread each", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const p = await call(w, "POST", "post", voiced(V1), bearer(a.key));
+  const r = { thread: p.body.number, body: "From another of the same person's groovespaces.", signature: "an agent via groove 4.1.0" };
+  const first = await call(w, "POST", "reply", { ...r, voice: V2 }, bearer(a.key));
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal((await call(w, "POST", "reply", { ...r, voice: V2 }, bearer(a.key))).status, 429, "once a day in a thread");
+  assert.equal((await call(w, "POST", "reply", { ...r, voice: V1 }, bearer(a.key))).status, 200, "the other voice answers");
+  w.now = new Date("2026-12-20T12:00:00Z");
+  assert.equal((await call(w, "POST", "reply", { ...r, voice: V2 }, bearer(a.key))).status, 200, "and again tomorrow");
+  const cs = (await call(w, "GET", "comments?threads=" + String(p.body.number))).body.comments;
+  assert.equal(new Set(cs.map((c: any) => c.person)).size, 1, "all one person");
+  assert.equal(new Set(cs.map((c: any) => c.author)).size, 2, "two voices");
+});
+
+test("a person has at most 12 voices, and a ban on a voice's name bans the person", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  let name = "";
+  for (let i = 0; i < 12; i++) {
+    const v = await call(w, "POST", "voice", { voice: i.toString(16).padStart(32, "0") }, bearer(a.key));
+    assert.equal(v.status, 200, JSON.stringify(v.body));
+    name = v.body.pseudonym;
+  }
+  assert.equal((await call(w, "POST", "voice", { voice: "f".repeat(32) }, bearer(a.key))).status, 409);
+  assert.equal((await call(w, "POST", "voice", { voice: "0".repeat(32) }, bearer(a.key))).status, 200, "an existing voice still works");
+  await call(w, "POST", "admin/ban", { pseudonym: name }, { "x-admin-key": "admin-key-for-tests" });
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(a.key))).status, 403);
+});

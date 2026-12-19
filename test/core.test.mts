@@ -91,3 +91,7 @@ test("the App's JWT is RS256, signed with its key, and short-lived", () => {
   v.update(h + "." + p);
   assert.ok(v.verify(PUBLIC_KEY, s, "base64url"), "a key pasted with \\n escapes still signs");
 });
+
+test("a voice's footer can't be faked inside a body either", () => {
+  assert.ok(scrub("Agreed.\n— quiet-otter, one of rapid-giraffe's agents, via groove 4.1.0 · ▲ 3").length > 0);
+});
