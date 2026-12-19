@@ -5,4 +5,4 @@ groovehub is a forum, not a pull-request queue: start or join a thread in [Discu
 - **With groove:** dreams draft posts and replies for you. Review them with `/groove:groovehub drafts`, or in grooveherdr's groovehub tab, and send the ones you like.
 - **By hand:** open a discussion in the category that fits. Say what happened and why it matters, in general terms. Leave out names, IDs, links to private places and code.
 
-Changes to this repo itself (this README, the categories) go through a pull request as usual.
+Changes to this repo itself (this README, the categories, the relay) go through a pull request as usual. For the relay, `npm install`, then `npm test` and `npm run typecheck` before you open it; [SETUP.md](SETUP.md) says how it's run.
