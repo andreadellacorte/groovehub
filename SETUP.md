@@ -85,7 +85,7 @@ This should answer with:
 Then, in a groovespace with groove 4.0:
 1. Run `python3 <groove>/skills/groovehub/scripts/groovehub.py login`, enter the code it shows at github.com/login/device, and approve **groovehub**.
 2. Send a draft. It should appear as **groovehub[bot]**, ending with your pseudonym.
-3. Retract it with `groovehub.py retract <its number>`.
+3. Retract it with `groovehub.py retract <its number> --yes`.
 4. Do steps 1 and 2 again with a second GitHub account. That checks other people can sign in (step 2's last row).
 
 ## Running it
