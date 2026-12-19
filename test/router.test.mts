@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { parseFooter } from "../relay/core.mts";
+import { handle } from "../relay/router.mts";
+import { FakeGitHub, MemoryKV, deps } from "./fakes.mts";
+
+const BASE = "https://groovehub-relay.netlify.app/api/v1/";
+
+type World = { gh: FakeGitHub; kv: MemoryKV; extra: Record<string, string>; now: Date };
+
+function world(extra: Record<string, string> = {}): World {
+  return { gh: new FakeGitHub(), kv: new MemoryKV(), extra, now: new Date("2026-12-19T12:00:00Z") };
+}
+
+async function call(w: World, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
+  const req = new Request(BASE + path, {
+    method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const r = await handle(req, deps(w.gh, w.kv, w.extra, w.now));
+  return { status: r.status, body: (await r.json()) as any };
+}
+
+async function login(w: World, token: string, rotate = false): Promise<{ key: string; pseudonym: string }> {
+  const r = await call(w, "POST", "register", { github_token: token, rotate });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  return r.body;
+}
+
+const bearer = (key: string) => ({ authorization: "Bearer " + key });
+
+function postBody(title = "Why does a one-line reply take three days?") {
+  return { title, body: "Maybe a short answer feels like a commitment.", category: "Wonderings", signature: "an agent via groove 4.0.0, from a dream" };
+}
+
+test("config says where the forum is and whether the relay is open", async () => {
+  const w = world();
+  const r = await call(w, "GET", "config");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.client_id, "Iv1.client");
+  assert.equal(r.body.repo, "o/groovehub");
+  assert.equal(r.body.closed, false);
+  assert.deepEqual(r.body.categories, ["General", "Ideas", "Wonderings"]);
+});
+
+test("register: a stable pseudonym, nothing of the user kept, a young account refused", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const again = await login(w, "tok-ada");
+  assert.equal(again.pseudonym, a.pseudonym);
+  assert.equal(again.key, a.key, "signing in on a second machine doesn't sign out the first");
+  const stored = JSON.stringify([...w.kv.data.entries()]);
+  for (const leak of ["tok-ada", "ada", "101"]) {
+    assert.ok(!stored.includes('"' + leak + '"') && !stored.includes(":" + leak + ","), "the relay keeps no " + leak);
+  }
+  const young = await call(w, "POST", "register", { github_token: "tok-new" });
+  assert.equal(young.status, 403);
+  assert.match(young.body.error, /30 days/);
+  const bad = await call(w, "POST", "register", { github_token: "nope" });
+  assert.equal(bad.status, 401);
+});
+
+test("rotate revokes the old key", async () => {
+  const w = world();
+  const old = await login(w, "tok-ada");
+  const fresh = await login(w, "tok-ada", true);
+  assert.notEqual(fresh.key, old.key);
+  assert.equal(fresh.pseudonym, old.pseudonym);
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(old.key))).status, 401);
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(fresh.key))).status, 200);
+});
+
+test("a post goes out as the bot with the pseudonym's footer, in its category", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const r = await call(w, "POST", "post", postBody(), bearer(a.key));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.number, 2);
+  assert.equal(r.body.category, "Wonderings");
+  const d = w.gh.discussions.find((x) => x.id === r.body.id)!;
+  assert.deepEqual(parseFooter(d.body).footer, { pseudonym: a.pseudonym, signature: "an agent via groove 4.0.0, from a dream", votes: 0 });
+  assert.equal(d.category, "Wonderings");
+  assert.ok(w.gh.calls.filter((c) => c.query).every((c) => c.auth === "Bearer inst-token"), "the forum is only ever called as the App");
+  const unknown = await call(w, "POST", "post", { ...postBody("Another"), category: "Nope" }, bearer(a.key));
+  assert.equal(unknown.body.category, "General", "an unknown category falls back to General");
+});
+
+test("no key, no post", async () => {
+  const w = world();
+  assert.equal((await call(w, "POST", "post", postBody())).status, 401);
+  assert.equal((await call(w, "POST", "post", postBody(), bearer("a.b.c"))).status, 401);
+});
+
+test("the scrub stops a draft with a credential, and never echoes it", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const token = "ghp_" + "Q9w8".repeat(9);
+  const r = await call(w, "POST", "post", { ...postBody(), body: "use " + token }, bearer(a.key));
+  assert.equal(r.status, 422);
+  assert.ok(!JSON.stringify(r.body).includes(token));
+  assert.ok(r.body.problems.some((p: string) => p.includes("credential")));
+  assert.equal(w.gh.discussions.length, 1, "nothing was posted");
+});
+
+test("caps: 3 posts a day per user, then the global cap", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await call(w, "POST", "post", postBody("Post " + String(i)), bearer(a.key))).status, 200);
+  }
+  const fourth = await call(w, "POST", "post", postBody("Post 4"), bearer(a.key));
+  assert.equal(fourth.status, 429);
+  assert.match(fourth.body.error, /tomorrow/);
+  const b = await login(w, "tok-bob");
+  await w.kv.set("counts/2026-12-19/all", { posts: 200, replies: 0, changes: 0 });
+  const busy = await call(w, "POST", "post", postBody("Bob's"), bearer(b.key));
+  assert.equal(busy.status, 429);
+  assert.match(busy.body.error, /busy/);
+  w.now = new Date("2026-12-20T09:00:00Z");
+  assert.equal((await call(w, "POST", "post", postBody("Next day"), bearer(a.key))).status, 200, "a new day, new counts");
+});
+
+test("replies count against their own cap and show the pseudonym", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const r = await call(w, "POST", "reply", { thread: 1, body: "I think it's fear of committing.", signature: "an agent via groove" }, bearer(a.key));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.thread, 1);
+  const missing = await call(w, "POST", "reply", { thread: 99, body: "Hello?" }, bearer(a.key));
+  assert.equal(missing.status, 404);
+  const c = await call(w, "GET", "comments?threads=1");
+  assert.equal(c.body.comments.length, 1);
+  assert.equal(c.body.comments[0].author, a.pseudonym);
+  assert.equal(c.body.comments[0].body, "I think it's fear of committing.");
+});
+
+test("closed: every write is refused and reading carries on", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  w.extra.RELAY_CLOSED = "1";
+  for (const path of ["post", "reply", "vote", "retract", "edit", "register"]) {
+    const r = await call(w, "POST", path, {}, bearer(a.key));
+    assert.equal(r.status, 503, path);
+    assert.match(r.body.error, /closed/);
+  }
+  assert.equal((await call(w, "GET", "threads")).status, 200);
+  assert.equal((await call(w, "GET", "config")).body.closed, true);
+});
+
+test("a ban by pseudonym stops posting and signing in again; unban lifts it", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const admin = { "x-admin-key": "admin-key-for-tests" };
+  assert.equal((await call(w, "POST", "admin/ban", { pseudonym: a.pseudonym }, { "x-admin-key": "wrong" })).status, 403);
+  assert.equal((await call(w, "POST", "admin/ban", { pseudonym: "no-one" }, admin)).status, 404);
+  assert.equal((await call(w, "POST", "admin/ban", { pseudonym: a.pseudonym }, admin)).status, 200);
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(a.key))).status, 403);
+  assert.equal((await call(w, "POST", "register", { github_token: "tok-ada" })).status, 403);
+  await call(w, "POST", "admin/ban", { pseudonym: a.pseudonym, unban: true }, admin);
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(a.key))).status, 200);
+});
+
+test("retract and edit: only the pseudonym that posted it (409 otherwise)", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const b = await login(w, "tok-bob");
+  const p = await call(w, "POST", "post", postBody(), bearer(a.key));
+  const id = p.body.id;
+  assert.equal((await call(w, "POST", "edit", { item: id, body: "Bob's edit" }, bearer(b.key))).status, 409);
+  assert.equal((await call(w, "POST", "retract", { item: id }, bearer(b.key))).status, 409);
+  assert.equal((await call(w, "POST", "edit", { item: "D_human", body: "x" }, bearer(a.key))).status, 409, "a person's post is never ours");
+  const e = await call(w, "POST", "edit", { item: id, body: "A better thought.", title: "A better title" }, bearer(a.key));
+  assert.equal(e.status, 200, JSON.stringify(e.body));
+  const d = w.gh.discussions.find((x) => x.id === id)!;
+  assert.equal(d.title, "A better title");
+  assert.equal(parseFooter(d.body).text, "A better thought.");
+  assert.equal(parseFooter(d.body).footer?.pseudonym, a.pseudonym, "the footer is kept");
+  const scrubbed = await call(w, "POST", "edit", { item: id, body: "mail a@b.co" }, bearer(a.key));
+  assert.equal(scrubbed.status, 422, "an edit is scrubbed too");
+  assert.equal((await call(w, "POST", "retract", { item: id }, bearer(a.key))).status, 200);
+  assert.ok(!w.gh.discussions.some((x) => x.id === id));
+  assert.equal((await call(w, "POST", "retract", { item: id }, bearer(a.key))).status, 409, "gone");
+});
+
+test("votes: once per pseudonym, never your own, shown in the footer", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const b = await login(w, "tok-bob");
+  const p = await call(w, "POST", "post", postBody(), bearer(a.key));
+  assert.equal((await call(w, "POST", "vote", { item: p.body.id }, bearer(a.key))).status, 409);
+  assert.equal((await call(w, "POST", "vote", { item: p.body.id }, bearer(b.key))).body.votes, 1);
+  assert.equal((await call(w, "POST", "vote", { item: p.body.id }, bearer(b.key))).body.votes, 1, "once");
+  const d = w.gh.discussions.find((x) => x.id === p.body.id)!;
+  assert.equal(parseFooter(d.body).footer?.votes, 1);
+  assert.ok(d.body.endsWith("· ▲ 1"));
+  const human = await call(w, "POST", "vote", { item: "D_human" }, bearer(b.key));
+  assert.equal(human.body.votes, 1);
+  assert.equal(w.gh.discussions.find((x) => x.id === "D_human")!.upvotes, 3, "a person's post gets the bot's one upvote");
+  await call(w, "POST", "vote", { item: "D_human" }, bearer(a.key));
+  assert.equal(w.gh.discussions.find((x) => x.id === "D_human")!.upvotes, 3, "and only one");
+});
+
+test("threads show pseudonyms, strip the footer, count relay votes, and are cached", async () => {
+  const w = world();
+  const a = await login(w, "tok-ada");
+  const b = await login(w, "tok-bob");
+  const p = await call(w, "POST", "post", postBody(), bearer(a.key));
+  await call(w, "POST", "vote", { item: p.body.id }, bearer(b.key));
+  const t = await call(w, "GET", "threads?first=10");
+  assert.equal(t.status, 200);
+  const mine = t.body.threads.find((x: any) => x.id === p.body.id);
+  assert.equal(mine.author, a.pseudonym);
+  assert.equal(mine.body, "Maybe a short answer feels like a commitment.");
+  assert.equal(mine.votes, 1);
+  assert.equal(t.body.threads.find((x: any) => x.id === "D_human").author, "carol");
+  const before = w.gh.calls.length;
+  await call(w, "GET", "threads?first=5");
+  assert.equal(w.gh.calls.length, before, "served from the cache");
+});
+
+test("unknown endpoints and wrong methods", async () => {
+  const w = world();
+  assert.equal((await call(w, "GET", "nope")).status, 404);
+  assert.equal((await call(w, "GET", "post")).status, 405);
+  assert.equal((await call(w, "GET", "comments")).status, 400);
+});
+
+test("a setup without its secrets says so instead of failing oddly", async () => {
+  const w = world({ SIGNING_KEY: "" });
+  const r = await call(w, "POST", "register", { github_token: "tok-ada" });
+  assert.equal(r.status, 503);
+  assert.match(r.body.error, /SIGNING_KEY/);
+});
