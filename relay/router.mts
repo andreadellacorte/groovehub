@@ -1,6 +1,7 @@
 // groovehub relay: the API (/api/v1/*). Everything it needs comes in `deps`, so tests run it with fakes.
 import {
-  CAPS, type Counts, MAX_VOICES, VOICE_ID, accountOldEnough, cleanSignature, composeFooter, day, makeKey, overCap,
+  CAPS, type Counts, MAX_VOICES, NEW_ANONYMOUS_PER_DAY, VOICE_ID, anonymousHash, cleanSignature, composeFooter, day,
+  makeKey, overCap,
   parseFooter, personOf, pseudonymFor, readKey, sameSecret, scrub, userHash, voiceHash, voicedSignature,
 } from "./core.mts";
 import {
@@ -22,7 +23,8 @@ export type Deps = {
   cache: { token?: string; expires?: number };
 };
 
-type User = { gen: number; created: string; pseudonym: string; voices?: number };
+/** anonymous: made without a GitHub sign-in; a sign-in later may take it over (links/<github hash> points to it). */
+type User = { gen: number; created: string; pseudonym: string; voices?: number; anonymous?: boolean };
 /** owner: the person's hash, whichever of their voices sent it. by: the pseudonym it's signed with. */
 type Item = { owner: string | null; kind: "discussion" | "comment"; signature?: string; votes: string[]; thread?: number; by?: string };
 type Who = { hash: string; pseudonym: string };
@@ -293,23 +295,56 @@ async function config(deps: Deps): Promise<Response> {
     categories,
     caps: { posts: CAPS.posts, replies: CAPS.replies },
     voices: MAX_VOICES,
+    sign_in: "optional",
   });
+}
+
+/** A person with no GitHub sign-in: a random hash, a pseudonym and a key, nothing else. */
+async function registerAnonymous(deps: Deps, signingKey: string): Promise<Response> {
+  const made = await update<{ n: number }>(deps.kv, "counts/" + day(deps.now()) + "/anonymous", (old) => ({ n: (old ? old.n : 0) + 1 }));
+  if (made.n > NEW_ANONYMOUS_PER_DAY) {
+    throw new HttpError(429, "groovehub is busy today: try tomorrow, or sign in with GitHub (groovehub.py login)");
+  }
+  const hash = anonymousHash();
+  const pseudonym = await claimPseudonym(deps.kv, hash);
+  await deps.kv.set("users/" + hash, { gen: 1, created: day(deps.now()), pseudonym, anonymous: true }, { onlyIfNew: true });
+  return json(200, { key: makeKey(signingKey, hash, 1), pseudonym, anonymous: true });
+}
+
+/** The anonymous person a sign-in may take over: a valid key of theirs, never taken over before. */
+async function adoptable(deps: Deps, key: unknown, signingKey: string): Promise<string | null> {
+  const read = typeof key === "string" ? readKey(signingKey, key) : null;
+  const user = read ? await getValue<User>(deps.kv, "users/" + read.hash) : null;
+  return read && user && user.anonymous && user.gen === read.gen && !(await banned(deps.kv, read.hash)) ? read.hash : null;
 }
 
 async function register(req: Request, deps: Deps): Promise<Response> {
   shut(deps.env);
   const b = await readJson(req);
-  const token = str(b, "github_token", 500);
   const pseudonymKey = need(deps.env, "PSEUDONYM_KEY");
   const signingKey = need(deps.env, "SIGNING_KEY");
+  if (b.github_token === undefined) {
+    return registerAnonymous(deps, signingKey);
+  }
+  const token = str(b, "github_token", 500);
   const u = await whoIs(deps.fetch, token);
   if (u.type && u.type !== "User") {
     throw new HttpError(403, "only a person's GitHub account can sign in to groovehub");
   }
-  if (!accountOldEnough(u.created_at, deps.now())) {
-    throw new HttpError(403, "GitHub accounts less than 30 days old can't post to groovehub yet");
+  const github = userHash(pseudonymKey, u.id);
+  // A GitHub account the relay hasn't seen takes over the anonymous person this machine already posted as, so the
+  // name, the voices and what they posted stay theirs, now on every machine they sign in on.
+  let link = await getValue<{ hash: string }>(deps.kv, "links/" + github);
+  let adopted = false;
+  if (!link && !(await getValue<User>(deps.kv, "users/" + github))) {
+    const anon = await adoptable(deps, b.adopt, signingKey);
+    if (anon && (await deps.kv.set("links/" + github, { hash: anon }, { onlyIfNew: true }))) {
+      await update<User>(deps.kv, "users/" + anon, (old) => ({ ...old!, anonymous: false }));
+      link = { hash: anon };
+      adopted = true;
+    }
   }
-  const hash = userHash(pseudonymKey, u.id);
+  const hash = link ? link.hash : github;
   if (await banned(deps.kv, hash)) {
     throw new HttpError(403, "this account can't post to groovehub");
   }
@@ -323,7 +358,7 @@ async function register(req: Request, deps: Deps): Promise<Response> {
   } else {
     user = existing;
   }
-  return json(200, { key: makeKey(signingKey, hash, user.gen), pseudonym: user.pseudonym });
+  return json(200, { key: makeKey(signingKey, hash, user.gen), pseudonym: user.pseudonym, adopted });
 }
 
 async function voice(req: Request, deps: Deps): Promise<Response> {

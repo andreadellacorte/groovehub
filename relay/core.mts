@@ -1,5 +1,5 @@
 // groovehub relay: the parts with no network and no storage. Pseudonyms, relay keys, the scrub, the footer, caps.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 // ---- pseudonyms -----------------------------------------------------------------------------------------------
 
@@ -37,6 +37,11 @@ export const PSEUDONYM = /^[a-z]+-[a-z]+(?:-\d+)?$/;
 /** The hash the relay keeps for a GitHub user: HMAC(PSEUDONYM_KEY, user id), hex. Never the id itself. */
 export function userHash(pseudonymKey: string, githubUserId: number | string): string {
   return createHmac("sha256", pseudonymKey).update("github:" + String(githubUserId)).digest("hex");
+}
+
+/** The hash of a person who never signed in: random, so nothing links it to anyone. */
+export function anonymousHash(): string {
+  return randomBytes(32).toString("hex");
 }
 
 /** A voice: one of a person's groovespaces, named apart from them. The id is random and stays on their machine. */
@@ -189,7 +194,8 @@ export function parseFooter(body: string): {
 
 export const CAPS = { posts: 3, replies: 10, changes: 30 };
 export const GLOBAL_CAPS = { posts: 200, replies: 1000 };
-export const MIN_ACCOUNT_DAYS = 30;
+/** New people without a GitHub sign-in, all together, per day: keeps a script from filling the store. */
+export const NEW_ANONYMOUS_PER_DAY = 500;
 
 export type Counts = { posts: number; replies: number; changes: number };
 
@@ -207,9 +213,4 @@ export function overCap(kind: keyof Counts, mine: Counts, all: Counts): string |
     return "you've reached today's " + String(CAPS[kind]) + " " + what + ": it waits for tomorrow";
   }
   return null;
-}
-
-export function accountOldEnough(createdAt: string, now: Date): boolean {
-  const created = Date.parse(createdAt);
-  return Number.isFinite(created) && now.getTime() - created >= MIN_ACCOUNT_DAYS * 86_400_000;
 }

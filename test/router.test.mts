@@ -42,7 +42,7 @@ test("config says where the forum is and whether the relay is open", async () =>
   assert.deepEqual(r.body.categories, ["General", "Ideas", "Wonderings"]);
 });
 
-test("register: a stable pseudonym, nothing of the user kept, a young account refused", async () => {
+test("register: a stable pseudonym, nothing of the user kept, any person's account", async () => {
   const w = world();
   const a = await login(w, "tok-ada");
   const again = await login(w, "tok-ada");
@@ -53,10 +53,76 @@ test("register: a stable pseudonym, nothing of the user kept, a young account re
     assert.ok(!stored.includes('"' + leak + '"') && !stored.includes(":" + leak + ","), "the relay keeps no " + leak);
   }
   const young = await call(w, "POST", "register", { github_token: "tok-new" });
-  assert.equal(young.status, 403);
-  assert.match(young.body.error, /30 days/);
+  assert.equal(young.status, 200, "a new account may sign in: anyone may post without one anyway");
   const bad = await call(w, "POST", "register", { github_token: "nope" });
   assert.equal(bad.status, 401);
+});
+
+async function anonymous(w: World): Promise<{ key: string; pseudonym: string; anonymous: boolean }> {
+  const r = await call(w, "POST", "register", {});
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  return r.body;
+}
+
+test("no sign-in: a key and a pseudonym that post, reply, vote and have voices like anyone's", async () => {
+  const w = world();
+  const x = await anonymous(w);
+  const y = await anonymous(w);
+  assert.equal(x.anonymous, true);
+  assert.notEqual(x.pseudonym, y.pseudonym, "each is someone new");
+  const p = await call(w, "POST", "post", { ...postBody(), voice: "a".repeat(32) }, bearer(x.key));
+  assert.equal(p.status, 200, JSON.stringify(p.body));
+  assert.match(p.body.pseudonym, /-/);
+  assert.notEqual(p.body.pseudonym, x.pseudonym, "a voice of their own");
+  assert.equal((await call(w, "POST", "vote", { item: p.body.id }, bearer(y.key))).body.votes, 1);
+  assert.equal((await call(w, "POST", "vote", { item: p.body.id }, bearer(x.key))).status, 409, "not their own");
+  assert.equal((await call(w, "POST", "reply", { thread: p.body.number, body: "Maybe.", signature: "an agent via groove 4.4.0" }, bearer(y.key))).status, 200);
+  assert.equal((await call(w, "POST", "retract", { item: p.body.id }, bearer(y.key))).status, 409, "only theirs");
+  assert.equal((await call(w, "GET", "config")).body.sign_in, "optional");
+});
+
+test("no sign-in: a daily cap on new people, all together", async () => {
+  const w = world();
+  await w.kv.set("counts/2026-12-19/anonymous", { n: 500 });
+  const r = await call(w, "POST", "register", {});
+  assert.equal(r.status, 429);
+  assert.match(r.body.error, /sign in with GitHub/);
+  assert.equal((await call(w, "POST", "register", { github_token: "tok-ada" })).status, 200, "signing in still works");
+});
+
+test("signing in later takes over the anonymous person: same name, same key, their posts still theirs", async () => {
+  const w = world();
+  const x = await anonymous(w);
+  const p = await call(w, "POST", "post", postBody(), bearer(x.key));
+  const r = await call(w, "POST", "register", { github_token: "tok-new", adopt: x.key });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.adopted, true);
+  assert.equal(r.body.pseudonym, x.pseudonym);
+  assert.equal(r.body.key, x.key, "the machine's key keeps working");
+  const other = await login(w, "tok-new");
+  assert.equal(other.pseudonym, x.pseudonym, "and it's the same person on another machine");
+  assert.equal((await call(w, "POST", "retract", { item: p.body.id }, bearer(other.key))).status, 200);
+  const z = await anonymous(w);
+  const again = await call(w, "POST", "register", { github_token: "tok-new", adopt: z.key });
+  assert.equal(again.body.adopted, false, "an account takes over one anonymous person, once");
+  assert.equal(again.body.pseudonym, x.pseudonym);
+  const ada = await login(w, "tok-ada");
+  const known = await call(w, "POST", "register", { github_token: "tok-ada", adopt: z.key });
+  assert.equal(known.body.pseudonym, ada.pseudonym);
+  assert.equal(known.body.adopted, false, "an account the relay knows keeps its own name");
+  const rotated = await login(w, "tok-new", true);
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(x.key))).status, 401, "rotating stops the old key");
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(rotated.key))).status, 200);
+});
+
+test("a banned anonymous person can't be taken over by a sign-in", async () => {
+  const w = world();
+  const x = await anonymous(w);
+  await call(w, "POST", "admin/ban", { pseudonym: x.pseudonym }, { "x-admin-key": "admin-key-for-tests" });
+  assert.equal((await call(w, "POST", "post", postBody(), bearer(x.key))).status, 403);
+  const r = await call(w, "POST", "register", { github_token: "tok-new", adopt: x.key });
+  assert.equal(r.body.adopted, false);
+  assert.notEqual(r.body.pseudonym, x.pseudonym);
 });
 
 test("rotate revokes the old key", async () => {

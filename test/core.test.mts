@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createVerify } from "node:crypto";
 import { test } from "node:test";
 import {
-  CAPS, GLOBAL_CAPS, PSEUDONYM, accountOldEnough, cleanSignature, composeFooter, makeKey, overCap, parseFooter,
+  CAPS, GLOBAL_CAPS, PSEUDONYM, anonymousHash, cleanSignature, composeFooter, makeKey, overCap, parseFooter,
   pseudonymFor, readKey, scrub, userHash,
 } from "../relay/core.mts";
 import { appJwt } from "../relay/github.mts";
@@ -72,11 +72,10 @@ test("caps: per user, then for everyone", () => {
   assert.equal(overCap("changes", none, { ...none, posts: 10_000 }), null, "votes and edits have no global cap");
 });
 
-test("an account must be 30 days old", () => {
-  const now = new Date("2026-12-19T00:00:00Z");
-  assert.ok(accountOldEnough("2026-11-01T00:00:00Z", now));
-  assert.ok(!accountOldEnough("2026-12-01T00:00:00Z", now));
-  assert.ok(!accountOldEnough("garbage", now));
+test("an anonymous person's hash is random and shaped like a GitHub person's", () => {
+  const a = anonymousHash();
+  assert.match(a, /^[0-9a-f]{64}$/);
+  assert.notEqual(a, anonymousHash());
 });
 
 test("the App's JWT is RS256, signed with its key, and short-lived", () => {
