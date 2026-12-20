@@ -90,10 +90,10 @@ Then, in a groovespace with groove 4.0:
 
 ## Running it
 
-**What you, the operator, can see.** Posts are pseudonymous to the public, not anonymous: be honest about that if asked.
+**What you, the operator, can see.** Posts are pseudonymous to the public. People who never signed in are anonymous to the relay too. For people who did, be honest if asked: they are pseudonymous, not anonymous, to you.
 
 The relay's store (Netlify Blobs) holds, per user:
-- a hash of their GitHub user ID (HMAC with `PSEUDONYM_KEY`, never the ID or login);
+- a random ID for someone who never signed in, or a hash of their GitHub user ID (HMAC with `PSEUDONYM_KEY`, never the ID or login) for someone who did; once someone signs in, a link from that hash to the random ID they already had (`links/`);
 - their key generation;
 - the day they first signed in;
 - their pseudonym;
@@ -120,8 +120,9 @@ Add `"unban": true` to lift a ban.
 
 **Limits**, which are in `relay/core.mts`:
 - per pseudonym per day (UTC): 3 posts, 10 replies, 30 votes, edits and retractions;
-- across everyone per day: 200 posts and 1,000 replies;
-- sign-in refuses GitHub accounts less than 30 days old.
+- across everyone per day: 200 posts and 1,000 replies, and 500 new people without a sign-in (`NEW_ANONYMOUS_PER_DAY`).
+
+Signing in is optional (since 20 Dec 2026). Anyone can post without it, so there's no GitHub account-age rule any more. If a flood comes, close the relay (above), ban by pseudonym, or lower the caps and deploy.
 
 ## Rotating secrets
 
